@@ -166,3 +166,134 @@ summary { padding: 12px 14px; font: 600 13px/1 var(--f-display); letter-spacing:
     <button type="submit">Send</button>
   </form>
 </div>
+<script>
+(() => {
+  const $ = s => document.querySelector(s);
+  const KEY = 'ultron.v1';
+  const pad = n => String(n).padStart(2, '0');
+  const todayStr = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const nowHM = () => { const d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+  const uid = () => Math.random().toString(36).slice(2, 8);
+  const fmt = t => { if (!t) return ''; const [h, m] = t.split(':').map(Number); return `${((h + 11) % 12) + 1}:${pad(m)} ${h < 12 ? 'AM' : 'PM'}`; };
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+  const defaults = () => ({
+    tasks: [],
+    rdone: {},
+    chat: [],
+    routine: [
+      { time: '08:30', title: 'Revision hour: one FR or SFM chapter' },
+      { time: '18:00', title: 'Gym' },
+      { time: '20:30', title: 'Learning block: DT or IDT lectures and notes' },
+      { time: '22:45', title: 'Practice block: questions and MCQs' },
+      { time: '00:30', title: 'Recap and error notebook' },
+      { time: '01:45', title: 'Wind down, lights out by 2:00' }
+    ],
+    settings: { key: '', model: 'gemini-flash-latest', voice: true, lang: 'en-IN', awake: false }
+  });
+
+  function load() {
+    const d = defaults();
+    try {
+      const r = JSON.parse(localStorage.getItem(KEY));
+      if (r) return { ...d, ...r, settings: { ...d.settings, ...(r.settings || {}) } };
+    } catch (e) {}
+    return d;
+  }
+  let S = load();
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+
+  function parseTime(s) {
+    s = s.replace(/\b([ap])\.m\./gi, '$1m');
+    const m = s.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) || s.match(/\bat\s+(\d{1,2}):(\d{2})\b/i);
+    if (!m) return '';
+    let h = +m[1]; const mi = +(m[2] || 0); const ap = (m[3] || '').toLowerCase();
+    if (ap === 'pm' && h < 12) h += 12;
+    if (ap === 'am' && h === 12) h = 0;
+    if (h > 23 || mi > 59) return '';
+    return pad(h) + ':' + pad(mi);
+  }
+  const validTime = t => (/^([01]\d|2[0-3]):[0-5]\d$/.test(t || '') ? t : '');
+  const sortKey = i => {
+    if (i.overdue) return -1;
+    if (!i.time) return 5000;
+    const [h, m] = i.time.split(':').map(Number);
+    return (h < 4 ? h + 24 : h) * 60 + m;
+  };
+
+  function todayItems() {
+    const td = todayStr();
+    const items = [];
+    for (const t of S.tasks) {
+      if (t.date === td || (!t.done && t.date < td)) items.push({ ...t, overdue: !t.done && t.date < td });
+    }
+    for (const r of S.routine) {
+      const id = 'r:' + r.time + ':' + r.title;
+      items.push({ id, title: r.title, time: r.time, done: !!S.rdone[td + '|' + id], routine: true, date: td });
+    }
+    return items.sort((a, b) => sortKey(a) - sortKey(b));
+  }
+
+  function addMsg(role, text) {
+    S.chat.push({ role, text, at: Date.now() });
+    S.chat = S.chat.slice(-30);
+    save(); renderLog();
+  }
+  function renderLog() {
+    const box = $('#log'); box.replaceChildren();
+    for (const m of S.chat.slice(-3)) box.append(el('div', 'm ' + (m.role === 'user' ? 'user' : 'bot'), m.text));
+  }
+
+  let synthOk = 'speechSynthesis' in window;
+  function pickVoice() {
+    if (!synthOk) return null;
+    const vs = speechSynthesis.getVoices(); const l = S.settings.lang;
+    return vs.find(v => v.lang === l) || vs.find(v => v.lang.startsWith(l.slice(0, 2))) || null;
+  }
+  function speak(text) {
+    if (!synthOk || !S.settings.voice || !text) return;
+    try {
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = S.settings.lang; const v = pickVoice(); if (v) u.voice = v;
+      u.onstart = () => setStatus('speaking');
+      u.onend = u.onerror = () => { if (!listening) setStatus('idle'); };
+      speechSynthesis.speak(u);
+    } catch (e) {}
+  }
+
+  const labels = { idle: 'Tap to talk', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking' };
+  function setStatus(s) {
+    $('#stage').className = 'stage ' + s;
+    $('#status').textContent = labels[s] || '';
+  }
+
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let rec = null, listening = false;
+  function toggleMic() {
+    if (!SR) { addMsg('bot', 'Voice input is not supported in this browser. Try Chrome on Android or Safari on iPhone, or type instead.'); return; }
+    if (listening) { rec.stop(); return; }
+    if (synthOk) speechSynthesis.cancel();
+    rec = new SR(); rec.lang = S.settings.lang; rec.interimResults = true; rec.continuous = false;
+    let finalText = '';
+    rec.onstart = () => { listening = true; setStatus('listening'); };
+    rec.onresult = e => {
+      let t = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        t += e.results[i][0].transcript;
+        if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
+      }
+      $('#msg').value = finalText || t;
+    };
+    rec.onerror = e => {
+      addMsg('bot', e.error === 'not-allowed' || e.error === 'service-not-allowed'
+        ? 'The microphone is blocked. Allow it in your browser site settings, then tap the orb again.'
+        : 'Voice problem: ' + e.error + '. You can type instead.');
+    };
+    rec.onend = () => {
+      listening = false;
+      const t = $('#msg').value.trim();
+      if (t) { $('#msg').value = ''; send(t); } else setStatus('idle');
+    };
+    try { rec.start(); } catch (e) { listening = false; }
+  }
