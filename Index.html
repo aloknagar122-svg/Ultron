@@ -297,3 +297,202 @@ summary { padding: 12px 14px; font: 600 13px/1 var(--f-display); letter-spacing:
     };
     try { rec.start(); } catch (e) { listening = false; }
   }
+  function briefText() {
+    const h = new Date().getHours();
+    const g = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+    const days = Math.ceil((new Date(2027, 10, 1) - new Date()) / 864e5);
+    const items = todayItems().filter(i => !i.done);
+    const head = `${g}. About ${days} days to November 2027. `;
+    if (!items.length) return head + 'Nothing pending right now. Ask me to add a task.';
+    const next = items.slice(0, 3).map(i => (i.time ? fmt(i.time) + ', ' : '') + i.title).join('. Then ');
+    return head + `You have ${items.length} items left. Next: ${next}.`;
+  }
+
+  function localBrain(raw) {
+    const t = raw.replace(/\b([ap])\.m\./gi, '$1m').trim();
+    const s = t.toLowerCase();
+    let m = t.match(/^(?:please\s+)?(?:add|remind me to|new task|task)\s+(?:a task\s+)?(.+)/i);
+    if (m) {
+      const time = parseTime(m[1]);
+      const title = m[1].replace(/\s*\b(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i, '').replace(/\s*\bat\s+\d{1,2}:\d{2}\b/i, '').trim();
+      if (title) return { reply: `Added ${title}${time ? ' at ' + fmt(time) : ''}.`, actions: [{ type: 'add', title, time, date: todayStr() }] };
+    }
+    m = s.match(/^(?:done|finished|completed|mark)\s+(.+)/);
+    if (m) {
+      const q = m[1].replace(/\bas done\b/, '').trim();
+      const task = S.tasks.find(x => !x.done && x.title.toLowerCase().includes(q));
+      return task
+        ? { reply: `Marked ${task.title} as done.`, actions: [{ type: 'done', id: task.id }] }
+        : { reply: `I could not find a pending task matching ${q}.`, actions: [] };
+    }
+    if (/plan|today|schedule|next|brief/.test(s)) return { reply: briefText(), actions: [] };
+    return { reply: 'I can add tasks, mark them done and read your plan. Add a free Gemini key in settings and I can think for myself.', actions: [] };
+  }
+
+  async function think() {
+    const d = new Date();
+    const tasks = S.tasks.map(t => `${t.id} | ${t.date} | ${t.time || '-'} | ${t.done ? 'done' : 'open'} | ${t.title}`).join('\n') || 'none';
+    const routine = S.routine.map(r => `${r.time} ${r.title}`).join('\n');
+    const sys = `You are Ultron, a calm, sharp personal assistant and study coach for a CA Final student (exam November 2027) who also wants to master every field of finance. You manage their schedule and tasks. Your reply is read aloud, so use at most three short plain sentences. Be direct, encouraging and honest. Protect sleep: at least 6 hours.
+Now: ${d.toString()}. Today's date is ${todayStr()}.
+Tasks (id | date | time | status | title):
+${tasks}
+Daily routine:
+${routine}
+Reply ONLY with JSON: {"reply": string, "actions": [...]}. Each action is one of {"type":"add","title":string,"time":"HH:MM" or "","date":"YYYY-MM-DD"}, {"type":"done","id":string}, {"type":"remove","id":string}. Use actions only when the user asks to change tasks. Resolve relative dates and times from now.`;
+    let hist = S.chat.slice(-10).map(m => ({ role: m.role === 'user' ? 'user' : 'model', parts: [{ text: m.text }] }));
+    while (hist.length && hist[0].role !== 'user') hist.shift();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(S.settings.model || 'gemini-flash-latest')}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: hist,
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.7 }
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
+    let txt = (((data.candidates || [])[0] || {}).content || {}).parts;
+    txt = txt && txt[0] && txt[0].text;
+    if (!txt) throw new Error('empty answer');
+    txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, '');
+    try {
+      const j = JSON.parse(txt);
+      return { reply: String(j.reply || 'Done.'), actions: Array.isArray(j.actions) ? j.actions : [] };
+    } catch (e) {
+      return { reply: txt.slice(0, 400), actions: [] };
+    }
+  }
+
+  function applyActions(list) {
+    for (const a of list) {
+      if (!a || typeof a !== 'object') continue;
+      if (a.type === 'add' && a.title) {
+        S.tasks.push({ id: uid(), title: String(a.title).slice(0, 140), time: validTime(a.time), date: /^\d{4}-\d{2}-\d{2}$/.test(a.date || '') ? a.date : todayStr(), done: false });
+      } else if (a.type === 'done') {
+        const t = S.tasks.find(x => x.id === a.id); if (t) t.done = true;
+      } else if (a.type === 'remove') {
+        S.tasks = S.tasks.filter(x => x.id !== a.id);
+      }
+    }
+    save();
+  }
+
+  async function send(text) {
+    text = (text || '').trim();
+    if (!text) return;
+    addMsg('user', text);
+    setStatus('thinking');
+    let out;
+    try { out = S.settings.key ? await think() : localBrain(text); }
+    catch (e) { out = { reply: 'I could not reach my brain: ' + e.message, actions: [] }; }
+    applyActions(out.actions);
+    addMsg('bot', out.reply);
+    renderTasks();
+    setStatus('idle');
+    speak(out.reply);
+  }
+
+  function renderTasks() {
+    const box = $('#list'); box.replaceChildren();
+    const items = todayItems();
+    $('#count').textContent = `${items.filter(i => !i.done).length} left of ${items.length}`;
+    if (!items.length) { const li = el('li', 'empty', 'Nothing here yet. Say "add revise SFM derivatives at 9 pm".'); box.append(li); return; }
+    for (const i of items) {
+      const row = el('li', 'item' + (i.done ? ' done' : '') + (i.overdue ? ' late' : ''));
+      const cb = el('button', 'chk'); cb.dataset.act = 'toggle'; cb.dataset.id = i.id;
+      cb.setAttribute('aria-pressed', String(i.done));
+      cb.setAttribute('aria-label', (i.done ? 'Mark not done: ' : 'Mark done: ') + i.title);
+      const body = el('div', 'body'); body.append(el('span', 'title', i.title));
+      const meta = [];
+      if (i.time) meta.push(fmt(i.time));
+      if (i.overdue) meta.push('from ' + i.date);
+      if (i.routine) meta.push('routine');
+      if (meta.length) body.append(el('span', 'meta', meta.join(' · ')));
+      row.append(cb, body);
+      if (!i.routine) {
+        const del = el('button', 'del', '×'); del.dataset.act = 'remove'; del.dataset.id = i.id;
+        del.setAttribute('aria-label', 'Delete ' + i.title); row.append(del);
+      }
+      box.append(row);
+    }
+  }
+  $('#list').addEventListener('click', e => {
+    const b = e.target.closest('button[data-act]'); if (!b) return;
+    const id = b.dataset.id;
+    if (b.dataset.act === 'toggle') {
+      if (id.startsWith('r:')) { const k = todayStr() + '|' + id; S.rdone[k] = !S.rdone[k]; }
+      else { const t = S.tasks.find(x => x.id === id); if (t) t.done = !t.done; }
+    } else { S.tasks = S.tasks.filter(x => x.id !== id); }
+    save(); renderTasks();
+  });
+
+  const fired = new Set();
+  setInterval(() => {
+    const hm = nowHM();
+    for (const i of todayItems()) {
+      if (i.done || i.time !== hm) continue;
+      const k = todayStr() + hm + i.id;
+      if (fired.has(k)) continue;
+      fired.add(k);
+      const msg = 'Reminder: ' + i.title + '.';
+      addMsg('bot', msg); speak(msg);
+      if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+    }
+  }, 15000);
+
+  let wl = null;
+  async function keepAwake(on) {
+    try {
+      if (on && !wl && navigator.wakeLock) { wl = await navigator.wakeLock.request('screen'); wl.addEventListener('release', () => { wl = null; }); }
+      else if (!on && wl) { await wl.release(); wl = null; }
+    } catch (e) {}
+  }
+  document.addEventListener('visibilitychange', () => { if (S.settings.awake && document.visibilityState === 'visible') keepAwake(true); });
+
+  function fillSettings() {
+    $('#key').value = S.settings.key; $('#model').value = S.settings.model;
+    $('#lang').value = S.settings.lang; $('#awake').checked = !!S.settings.awake;
+    $('#routine').value = S.routine.map(r => `${r.time} | ${r.title}`).join('\n');
+    syncVoiceBtn();
+  }
+  function syncVoiceBtn() {
+    const b = $('#voiceBtn'); b.setAttribute('aria-pressed', String(!!S.settings.voice));
+    b.textContent = S.settings.voice ? 'Voice on' : 'Voice off';
+  }
+  $('#saveBtn').addEventListener('click', () => {
+    S.settings.key = $('#key').value.trim();
+    S.settings.model = $('#model').value.trim() || 'gemini-flash-latest';
+    S.settings.lang = $('#lang').value;
+    S.settings.awake = $('#awake').checked;
+    const rows = [];
+    for (const line of $('#routine').value.split('\n')) {
+      const m = line.match(/^\s*(\d{1,2}):(\d{2})\s*\|\s*(.+?)\s*$/);
+      if (m && +m[1] < 24 && +m[2] < 60) rows.push({ time: pad(+m[1]) + ':' + m[2], title: m[3] });
+    }
+    S.routine = rows;
+    save(); keepAwake(S.settings.awake); renderTasks();
+    $('#settings').open = false;
+    addMsg('bot', S.settings.key ? 'Settings saved. My brain is online.' : 'Settings saved. Without a key I only handle simple commands.');
+  });
+  $('#voiceBtn').addEventListener('click', () => {
+    S.settings.voice = !S.settings.voice; save(); syncVoiceBtn();
+    if (!S.settings.voice && synthOk) speechSynthesis.cancel();
+  });
+
+  $('#orb').addEventListener('click', toggleMic);
+  $('#form').addEventListener('submit', e => { e.preventDefault(); const v = $('#msg').value; $('#msg').value = ''; send(v); });
+  document.querySelectorAll('.chip').forEach(c => c.addEventListener('click', () => send(c.dataset.say)));
+  if (synthOk) speechSynthesis.onvoiceschanged = () => {};
+
+  const days = Math.ceil((new Date(2027, 10, 1) - new Date()) / 864e5);
+  $('#days').textContent = `CA FINAL · ${days} DAYS TO NOV 2027`;
+  fillSettings(); renderLog(); renderTasks(); setStatus('idle');
+  if (S.settings.awake) keepAwake(true);
+  if (!S.chat.length) addMsg('bot', 'I am Ultron. Tap the orb and tell me what to plan, or tap "Brief me".');
+})();
+</script>
+</body>
+</html>
